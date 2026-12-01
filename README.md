@@ -1,5 +1,41 @@
 # GraphPlanner: Graph Memory-Augmented Agentic Routing for Multi-Agent LLMs
+conda activate ~/storage/envs/vllm
+export STORAGE=~/storage/graphplanner HF_HOME=~/storage/graphplanner/hf_cache
 
+GPUS="1 2" QUANT=none bash scripts/serve_phase2.sh
+
+pkill -f "vllm serve"
+pkill -f "vllm serve nvidia/Llama3-ChatQA"
+# Check that all 5 vLLM servers are up
+bash scripts/serve_phase2.sh status
+
+cd ~/research/graphplanner/GraphPlanner
+conda activate graphplanner
+export WANDB_MODE=offline WANDB_DIR=~/storage/graphplanner
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2
+export HF_HOME=~/storage/graphplanner/hf_cache
+
+python -m router_planner.dynamic_router.train \
+  --query_file data/router_data_train.csv \
+  --test_query_file ~/storage/graphplanner/router_data_test_small.csv \
+  --llm_file config/llm_descriptions_with_embeddings.json \
+  --agent_file config/agent_roles_with_embeddings.json \
+  --max_planner_calls 2 --gnn_backbone dblayer \
+  --batch_size 8 --max_episodes 125 \
+  --test_every_n_episodes 25 --test_batch_size 128 \
+  --save_dir ~/storage/graphplanner/checkpoints \
+  --wandb_project graphplanner_dynamic --experiment_name dynamic_local_v1 \
+  2>&1 | tee ~/storage/graphplanner/logs/dynamic_local_v1.log
+
+
+
+
+tmux attach -t online_pd_req
+
+1. First test results
+
+
+online_v40
 <p align="center">
     <a href="https://github.com/ulab-uiuc/GraphPlanner">
         <img alt="Stars" src="https://img.shields.io/github/stars/ulab-uiuc/GraphPlanner">

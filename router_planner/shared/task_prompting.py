@@ -50,7 +50,10 @@ def format_mc_prompt(question: str, choices) -> str:
 
 def format_gsm8k_prompt(query: str) -> str:
     """Format prompt for GSM8K math word problems."""
-    return f"Answer the following question.\n\nQuestion: {query}"
+    # The final-answer line was added (the released prompt asked for no format, and the
+    # scorer then took the LAST number in the reply, e.g. "...costs $4 more than 2 bagels" -> 2).
+    return (f"Answer the following question. At the end, write the final numerical answer "
+            f"after ####, for example: #### 42\n\nQuestion: {query}")
 
 
 def format_math_prompt(query: str) -> str:

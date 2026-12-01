@@ -45,7 +45,14 @@ class Env_route:
                  max_planner_calls: int = 5,
                  max_width: int = 3,
                  max_depth: int = 3,
-                 device=None, emb_model=None):
+                 device=None, emb_model=None,
+                 alpha: float = 0.0, cost_scale: float = 1000.0):
+
+        # Cost-utility trade-off (paper Eq. 4): every step gets -alpha * C(a_t),
+        # with C(a_t) = step_cost / cost_scale. alpha = 0 -> reward is accuracy only
+        # (the released code's behaviour).
+        self.alpha = alpha
+        self.cost_scale = cost_scale
 
         self.max_planner_calls = max_planner_calls
         self.max_width = max_width
@@ -405,6 +412,11 @@ class Env_route:
         self.planner_call_count = 0
         self.total_cost = 0.0
 
+        # Debug log for this episode: one entry per LLM call, plus the final answer
+        self.step_log = []
+        self.final_prompt = None
+        self.final_response = None
+
         # Initial state is the query embedding
         self.state = self.to_tensor(self.current_query["query_embedding"]).to(self.device)
 
@@ -444,16 +456,37 @@ class Env_route:
         llm_name = action_info["llm"]
 
         self.execution_path.append(f"{role}_{llm_name}")
+        node = self.current_node
 
         # Route to appropriate handler based on role
         if role == "planner":
-            return self._step_planner(action, llm_name)
+            result = self._step_planner(action, llm_name)
+            output = "\n".join(node.get("sub_queries") or [])
         elif role == "executor":
-            return self._step_executor(action, llm_name)
+            result = self._step_executor(action, llm_name)
+            output = node.get("response")
         elif role == "summarizer":
-            return self._step_summarizer(action, llm_name)
+            result = self._step_summarizer(action, llm_name)
+            output = node.get("summary")
         else:
             raise ValueError(f"Unknown role: {role}")
+
+        # Debug log only: what this LLM call was asked and what it returned
+        self.step_log.append({
+            "step": len(self.step_log) + 1,
+            "role": role,
+            "llm": llm_name,
+            "depth": node["depth"] if node else None,
+            "node_query": node["query"] if node else None,
+            "output": output,
+        })
+
+        # Paper Eq. 4: r_t = U - alpha*C(a_t) at the terminal step, -alpha*C(a_t) otherwise.
+        # result = (state, done, step_cost, reward, emb, local_mem, his_index, mask)
+        if self.alpha:
+            penalty = self.alpha * result[2] / self.cost_scale
+            result = result[:3] + (result[3] - penalty,) + result[4:]
+        return result
 
     def _step_planner(self, action: int, llm_name: str):
         """Handle planner action - decompose query into sub-queries with context."""
@@ -557,6 +590,8 @@ class Env_route:
         if is_final:
             response, prompt_used = self.executor(query, llm_name, if_final=True,
                                                   context=context, full_context=full_context)
+            self.final_prompt = prompt_used      # debug log only
+            self.final_response = response
             # Calculate reward for final answer
             reward = eval_perf(
                 metric=self.current_query['metric'],

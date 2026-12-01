@@ -27,21 +27,35 @@ import threading
 
 
 # ---------------------------------------------------------------------------
-# LLM API Client Setup
+# LLM Client Setup
 # ---------------------------------------------------------------------------
-# API keys are loaded from the NVIDIA_API_KEYS environment variable.
-# Set it as a comma-separated string, e.g.:
-#   export NVIDIA_API_KEYS="[YOUR_API_KEY_1],[YOUR_API_KEY_2],[YOUR_API_KEY_3]"
+# Models are served locally with vLLM (see scripts/serve_phase2.sh), one
+# OpenAI-compatible server per model. Map each model id (the "model" field in
+# config/llm_descriptions_with_embeddings.json) to its server URL.
+# Override the whole map with a JSON string, e.g.:
+#   export LOCAL_LLM_ENDPOINTS='{"qwen/qwen2.5-7b-instruct": "http://host:8001/v1"}'
+DEFAULT_LOCAL_LLM_ENDPOINTS = {
+    "qwen/qwen2.5-7b-instruct": "http://localhost:8001/v1",
+    "google/codegemma-7b": "http://localhost:8002/v1",
+    "google/gemma-2-9b-it": "http://localhost:8003/v1",
+    "nvidia/llama3-chatqa-1.5-8b": "http://localhost:8004/v1",
+    "mistralai/mistral-7b-instruct-v0.3": "http://localhost:8005/v1",
+}
 
+_endpoints_env = os.environ.get("LOCAL_LLM_ENDPOINTS", "").strip()
+LOCAL_LLM_ENDPOINTS = json.loads(_endpoints_env) if _endpoints_env else DEFAULT_LOCAL_LLM_ENDPOINTS
+
+# One client per distinct local server URL (vLLM ignores the API key)
+_local_clients = {
+    url: OpenAI(base_url=url, api_key="EMPTY", timeout=300, max_retries=3)
+    for url in set(LOCAL_LLM_ENDPOINTS.values())
+}
+
+# Optional fallback: NVIDIA API for models that are not served locally.
+# Set NVIDIA_API_KEYS as a comma-separated string only if you need it, e.g.:
+#   export NVIDIA_API_KEYS="[YOUR_API_KEY_1],[YOUR_API_KEY_2]"
 _api_keys_str = os.environ.get("NVIDIA_API_KEYS", "")
 API_KEYS = [k.strip() for k in _api_keys_str.split(",") if k.strip()]
-
-if not API_KEYS:
-    import warnings
-    warnings.warn(
-        "NVIDIA_API_KEYS environment variable is not set. "
-        "LLM API calls will fail. Set it as a comma-separated list of API keys."
-    )
 
 # Create one OpenAI-compatible client per key
 clients = [
@@ -219,6 +233,31 @@ def cem_score(prediction: str, ground_truth: str) -> float:
     return 1.0 if (norm_pred == norm_gt or norm_gt in norm_pred) else 0.0
 
 
+def cem_alias_score(prediction: str, aliases: List[str]) -> float:
+    """
+    Contained match against a list of acceptable answers (TriviaQA value + aliases).
+    Returns 1.0 if any alias appears in the prediction as whole words, ignoring case,
+    punctuation, articles and accents ("Medellín" == "medellin"). Wikipedia tags in
+    parentheses are dropped ("Nemesis (band)" -> "nemesis"). Aliases shorter than 3
+    characters are skipped (they would match too easily), except the main answer (first).
+    """
+    import unicodedata
+
+    def norm(s):
+        s = unicodedata.normalize("NFKD", str(s))
+        s = "".join(ch for ch in s if not unicodedata.combining(ch))
+        return normalize_answer(s)
+
+    pred = f" {norm(prediction)} "
+    for i, alias in enumerate(aliases):
+        a = norm(re.sub(r"\s*\([^)]*\)", "", str(alias)))
+        if not a or (len(a) < 3 and i > 0):
+            continue
+        if f" {a} " in pred:
+            return 1.0
+    return 0.0
+
+
 def cemf1_score(prediction: str, ground_truth: str) -> float:
     """
     CEM-F1: returns 1.0 on exact/contained match, otherwise token-level F1.
@@ -296,10 +335,11 @@ def model_prompting(
     top_p: Optional[float] = 0.7,
 ) -> str:
     """
-    Send a prompt to an LLM via the NVIDIA API (OpenAI-compatible).
+    Send a prompt to an LLM through an OpenAI-compatible endpoint.
 
-    Uses thread-safe round-robin rotation across configured API keys
-    for load balancing.
+    Models listed in LOCAL_LLM_ENDPOINTS go to their local vLLM server.
+    Any other model falls back to the NVIDIA API, using thread-safe
+    round-robin rotation across the keys in NVIDIA_API_KEYS.
 
     Args:
         llm_model: Model identifier (e.g., "meta/llama-3.1-8b-instruct").
@@ -311,16 +351,18 @@ def model_prompting(
     Returns:
         Generated text response.
     """
-    # Handle known broken model IDs
-    if llm_model == "google/codegemma-7b":
-        llm_model = "google/gemma-3-27b-it"
-
-    # Thread-safe client selection
-    with _client_lock:
-        client = next(_client_cycle)
-
-    if client is None:
-        raise RuntimeError("No API keys configured. Set NVIDIA_API_KEYS env var.")
+    local_url = LOCAL_LLM_ENDPOINTS.get(llm_model)
+    if local_url is not None:
+        client = _local_clients[local_url]
+    else:
+        # Thread-safe client selection for the NVIDIA API fallback
+        with _client_lock:
+            client = next(_client_cycle)
+        if client is None:
+            raise RuntimeError(
+                f"Model '{llm_model}' is not in LOCAL_LLM_ENDPOINTS and no "
+                f"NVIDIA_API_KEYS are set. Serve it locally or set the keys."
+            )
 
     try:
         completion = client.chat.completions.create(

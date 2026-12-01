@@ -14,6 +14,7 @@ Usage:
 """
 
 import os
+import json
 import argparse
 import time
 import threading
@@ -39,6 +40,20 @@ if wandb_key:
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print("Using device:", device)
+
+# Task -> paper domain (Table 3 columns: Math, Code, CS, WK, Popular)
+TASK_TO_DOMAIN = {
+    "gsm8k": "Math", "math": "Math",
+    "mbpp": "Code", "human_eval": "Code",
+    "commonsense_qa": "CS", "arc_challenge": "CS", "openbook_qa": "CS",
+    "natural_qa": "WK", "trivia_qa": "WK",
+    "mmlu": "Popular", "gpqa": "Popular",
+}
+DOMAIN_ORDER = ["Math", "Code", "CS", "WK", "Popular"]
+
+# Save question / gold / final answer / every LLM call in the test CSVs.
+# Off by default; turn on with --log_responses 1 (set in main()).
+LOG_RESPONSES = False
 
 
 def operate_global(request):
@@ -150,6 +165,9 @@ def test_agent_on_dataset_subprocess(request):
         request['action_mask']
     )
 
+    query_start = time.time()   # Table 15: end-to-end latency for this query
+    router_time = 0.0           # Table 15: time spent in the router's decisions only
+
     with torch.no_grad():
         state = torch.stack([state]).to(device)
         his_tables = {
@@ -164,13 +182,19 @@ def test_agent_on_dataset_subprocess(request):
         }
         episode_reward = 0
         episode_cost = 0
+        trajectory = []  # "role:llm" for each step (one LLM call per step)
+        query_info = dict(getattr(test_env, "current_query", {}) or {})
 
         for t in range(max_timesteps):
             his_index = torch.tensor(his_index).to(device)
+            t_router = time.time()
             action, _, _, _ = agent.select_action(
                 state, local_tables, his_tables, his_index,
                 action_mask=action_mask, greedy=True
             )
+            router_time += time.time() - t_router
+            action_info = test_env.action_map.get(int(action), {})
+            trajectory.append(f"{action_info.get('role', '?')}:{action_info.get('llm', '?')}")
 
             # Environment step
             next_state, done, cost, reward, next_agent_llm_emb, local_memory_table, his_index, next_action_mask = test_env.next_step(
@@ -190,12 +214,74 @@ def test_agent_on_dataset_subprocess(request):
             if done:
                 break
 
-    return episode_reward, t + 1, episode_cost
+    record = {
+        "reward": episode_reward,
+        "episode_length": t + 1,
+        "cost": episode_cost,
+        "task_name": query_info.get("task_name", "unknown"),
+        "query_id": query_info.get("query.id"),
+        "trajectory": " -> ".join(trajectory),
+        "latency_s": time.time() - query_start,   # whole query: router + LLM calls + embeddings
+        "router_s": router_time,                  # router decisions only (GNN forward passes)
+    }
+    if LOG_RESPONSES:
+        # Debug text: question, gold answer, final prompt/answer, and every LLM call
+        record.update({
+            "query": query_info.get("query"),
+            "gt": query_info.get("gt"),
+            "final_response": getattr(test_env, "final_response", None),
+            "final_prompt": getattr(test_env, "final_prompt", None),
+            "steps": json.dumps(getattr(test_env, "step_log", []), ensure_ascii=False),
+        })
+    return record
+
+
+def summarize_by_domain(records):
+    """Per-task and per-domain accuracy/cost/LLM-calls from per-query test records."""
+    df = pd.DataFrame(records)
+    df["domain"] = df["task_name"].map(TASK_TO_DOMAIN).fillna("Other")
+    stats = {}
+    for task, g in df.groupby("task_name"):
+        stats[f"test_task_acc/{task}"] = g["reward"].mean()
+    domain_accs = []
+    for domain in DOMAIN_ORDER + (["Other"] if (df["domain"] == "Other").any() else []):
+        g = df[df["domain"] == domain]
+        if len(g) == 0:
+            continue
+        stats[f"test_acc/{domain}"] = g["reward"].mean()
+        stats[f"test_cost/{domain}"] = g["cost"].mean()
+        stats[f"test_llm_calls/{domain}"] = g["episode_length"].mean()
+        if domain != "Other":
+            domain_accs.append(g["reward"].mean())
+    stats["test_acc/avg_over_queries"] = df["reward"].mean()
+    stats["test_acc/avg_over_domains"] = float(np.mean(domain_accs)) if domain_accs else float("nan")
+    stats["test_avg_llm_calls"] = df["episode_length"].mean()
+    return stats
+
+
+def print_domain_table(stats):
+    """Print a Table-3-style summary."""
+    header = f"{'Domain':<10}{'Acc':>8}{'Cost':>12}{'LLM calls':>12}"
+    print(header)
+    print("-" * len(header))
+    for domain in DOMAIN_ORDER + ["Other"]:
+        if f"test_acc/{domain}" not in stats:
+            continue
+        print(f"{domain:<10}{100 * stats[f'test_acc/{domain}']:>7.1f}%"
+              f"{stats[f'test_cost/{domain}']:>12.1f}{stats[f'test_llm_calls/{domain}']:>12.2f}")
+    print("-" * len(header))
+    print(f"{'Avg (queries)':<14}{100 * stats['test_acc/avg_over_queries']:>6.1f}%   "
+          f"Avg (domains) {100 * stats['test_acc/avg_over_domains']:.1f}%   "
+          f"LLM calls {stats['test_avg_llm_calls']:.2f}")
 
 
 def test_agent_on_dataset(agent, test_query_file, llm_file, agent_file, max_planner_calls=5,
-                          max_timesteps=500, batch_size=2, his_memory=None):
-    """Test trained agent on the full test dataset."""
+                          max_timesteps=500, batch_size=2, his_memory=None, results_path=None):
+    """Test trained agent on the full test dataset.
+
+    If results_path is given, per-query results (task, reward, cost, LLM calls,
+    chosen role:LLM sequence) are written there as CSV.
+    """
 
     test_start_time = time.time()
     his_memory_table = his_memory.get_table()
@@ -218,6 +304,7 @@ def test_agent_on_dataset(agent, test_query_file, llm_file, agent_file, max_plan
     test_rewards = []
     test_episode_lengths = []
     test_costs = []
+    test_records = []
 
     if hasattr(agent, 'eval'):
         agent.eval()
@@ -269,9 +356,10 @@ def test_agent_on_dataset(agent, test_query_file, llm_file, agent_file, max_plan
                     results.append(r)
 
         for res in results:
-            test_rewards.append(res[0])
-            test_episode_lengths.append(res[1])
-            test_costs.append(res[2])
+            test_rewards.append(res["reward"])
+            test_episode_lengths.append(res["episode_length"])
+            test_costs.append(res["cost"])
+            test_records.append(res)
 
         del test_envs
         del states
@@ -300,8 +388,28 @@ def test_agent_on_dataset(agent, test_query_file, llm_file, agent_file, max_plan
         'test_avg_cost': np.mean(test_costs),
         'test_total_cost': np.sum(test_costs),
         'test_samples': num_test_samples,
-        'test_duration': test_duration
+        'test_duration': test_duration,
+        # Table 15 (inference). Latency is per query; with test_batch_size > 1 the
+        # queries run concurrently, so use --test_batch_size 1 for a clean latency.
+        'test_avg_latency_s': float(np.mean([r["latency_s"] for r in test_records])),
+        'test_avg_router_s': float(np.mean([r["router_s"] for r in test_records])),
+        'test_wall_s_per_query': test_duration / max(num_test_samples, 1),
+        'test_peak_gpu_gib': (torch.cuda.max_memory_allocated() / 2 ** 30
+                              if torch.cuda.is_available() else 0.0),
     }
+    test_stats.update(summarize_by_domain(test_records))
+    print_domain_table(test_stats)
+    print(f"Inference time (Table 15): latency {test_stats['test_avg_latency_s']:.2f} s/query, "
+          f"router only {test_stats['test_avg_router_s']:.3f} s/query, "
+          f"wall {test_stats['test_wall_s_per_query']:.2f} s/query "
+          f"(batch {batch_size}), peak GPU {test_stats['test_peak_gpu_gib']:.2f} GiB")
+
+    if results_path:
+        os.makedirs(os.path.dirname(os.path.abspath(results_path)), exist_ok=True)
+        df = pd.DataFrame(test_records)
+        df["domain"] = df["task_name"].map(TASK_TO_DOMAIN).fillna("Other")
+        df.to_csv(results_path, index=False)
+        print(f"Per-query test results saved to: {results_path}")
 
     return test_stats
 
@@ -399,7 +507,8 @@ def train_ppo(query_file, llm_file, agent_file, test_query_file=None,
               experiment_name=None, gpu_id=None, test_every_n_episodes=10,
               batch_size=1, test_batch_size=1, test_before_train=True,
               save_dir="./checkpoints", load_best_model_path=None,
-              force_planner_episodes=50, gnn_backbone="dblayer"):
+              force_planner_episodes=50, gnn_backbone="dblayer",
+              alpha=0.0, cost_scale=1000.0):
     """Train PPO agent with flexible architecture and planner call limit."""
 
     # Create save directory
@@ -426,7 +535,10 @@ def train_ppo(query_file, llm_file, agent_file, test_query_file=None,
         "test_every_n_episodes": test_every_n_episodes,
         "test_query_file": test_query_file,
         "save_dir": save_dir,
-        "load_best_model_path": load_best_model_path
+        "load_best_model_path": load_best_model_path,
+        "alpha": alpha,
+        "cost_scale": cost_scale,
+        "batch_size": batch_size,
     }
 
     if test_query_file:
@@ -467,10 +579,14 @@ def train_ppo(query_file, llm_file, agent_file, test_query_file=None,
         else:
             print(f"No corresponding memory table found at: {memory_path}")
 
-    # Create environment with planner call limit
+    # Create environment with planner call limit.
+    # alpha applies to the training reward only; the test env keeps alpha = 0 so
+    # test "reward" stays pure accuracy (cost is reported separately).
     env = Env_route(query_file=query_file, test_query_file=test_query_file,
                     llm_file=llm_file, agent_file=agent_file,
-                    max_planner_calls=max_planner_calls, device=device)
+                    max_planner_calls=max_planner_calls, device=device,
+                    alpha=alpha, cost_scale=cost_scale)
+    print(f"Reward: accuracy - {alpha} * step_cost / {cost_scale}")
 
     # Create and optionally load memory table
     his_memory_table = MemoryTable()
@@ -498,7 +614,8 @@ def train_ppo(query_file, llm_file, agent_file, test_query_file=None,
                     max_planner_calls=max_planner_calls,
                     max_timesteps=max_timesteps,
                     batch_size=test_batch_size,
-                    his_memory=his_memory_table
+                    his_memory=his_memory_table,
+                    results_path=os.path.join(save_dir, f"{experiment_name}_test_initial.csv")
                 )
 
             print(f"Initial Test Results (Before Training):")
@@ -509,6 +626,8 @@ def train_ppo(query_file, llm_file, agent_file, test_query_file=None,
                 "initial_test_avg_reward": initial_test_stats['test_avg_reward'],
                 "memory_table_size": his_memory_table.get_size()
             }
+            initial_log_dict.update({f"initial_{k}": v for k, v in initial_test_stats.items()
+                                     if k.startswith(("test_acc/", "test_cost/", "test_llm_calls/", "test_task_acc/"))})
             wandb.log(initial_log_dict)
             print("=" * 60)
 
@@ -586,15 +705,25 @@ def train_ppo(query_file, llm_file, agent_file, test_query_file=None,
 
         return avg_episode_entropy, reward, avg_episode_length
 
+    # Table 15 timing: data collection (LLM rollouts) vs NN training (PPO updates).
+    # Tests during training are excluded from both.
+    train_start_time = time.time()
+    total_rollout_time = 0.0
+    total_update_time = 0.0
+    total_test_time = 0.0
+    num_updates = 0
+
     for episode in range(max_episodes):
         episode_start_time = time.time()
 
         # Determine if this episode should force planner first
         force_planner_first = episode < force_planner_episodes
 
+        t_rollout = time.time()
         avg_episode_entropy, episode_reward, avg_episode_length = batch_operate(
             agent, env, batch_size, his_memory_table, force_planner_first=force_planner_first
         )
+        total_rollout_time += time.time() - t_rollout
 
         should_train = False
         training_reason = ""
@@ -608,11 +737,14 @@ def train_ppo(query_file, llm_file, agent_file, test_query_file=None,
             training_reason = f"Scheduled training"
 
         if should_train:
+            t_update = time.time()
             policy_loss, value_loss, training_entropy = agent.update(
                 global_query_id_embed,
                 global_LLM_role_id_embed,
                 his_memory_table, 32
             )
+            total_update_time += time.time() - t_update
+            num_updates += 1
             print(f"Episode {episode}: {training_reason}")
         else:
             policy_loss, value_loss, training_entropy = 0, 0, 0
@@ -652,7 +784,10 @@ def train_ppo(query_file, llm_file, agent_file, test_query_file=None,
             "episode_duration": episode_duration,
             "training_occurred": should_train,
             "memory_table_size": his_memory_table.get_size(),
-            "force_planner_first": force_planner_first
+            "force_planner_first": force_planner_first,
+            "time/rollout_min": total_rollout_time / 60,
+            "time/update_min": total_update_time / 60,
+            "time/num_updates": num_updates,
         }
 
         if should_train:
@@ -664,6 +799,7 @@ def train_ppo(query_file, llm_file, agent_file, test_query_file=None,
 
         if test_query_file and (episode + 1) % test_every_n_episodes == 0:
             print(f"Testing at episode {episode + 1}...")
+            t_test = time.time()
             with torch.no_grad():
                 test_stats = test_agent_on_dataset(
                     agent=agent,
@@ -673,9 +809,11 @@ def train_ppo(query_file, llm_file, agent_file, test_query_file=None,
                     max_planner_calls=max_planner_calls,
                     max_timesteps=max_timesteps,
                     batch_size=test_batch_size,
-                    his_memory=his_memory_table
+                    his_memory=his_memory_table,
+                    results_path=os.path.join(save_dir, f"{experiment_name}_test_ep{episode + 1}.csv")
                 )
 
+            total_test_time += time.time() - t_test
             log_dict.update(test_stats)
             print(f"Test Results: Avg Reward = {test_stats['test_avg_reward']:.2f}")
 
@@ -695,6 +833,11 @@ def train_ppo(query_file, llm_file, agent_file, test_query_file=None,
             print(f"Final solved memory saved to: {final_memory_path}")
             break
 
+        # Early stop requested by the agent (experiments/collapse_fix/train_fix.py --entropy_stop)
+        if getattr(agent, "stop_training", False):
+            print(f"Early stop after episode {episode}")
+            break
+
     # Save final model and memory at end of training
     final_model_path = os.path.join(save_dir, f"{experiment_name}_final_model.pth")
     final_memory_path = os.path.join(save_dir, f"{experiment_name}_final_memory.pkl")
@@ -712,6 +855,36 @@ def train_ppo(query_file, llm_file, agent_file, test_query_file=None,
     print(f"Final model saved at: {final_model_path}")
     print(f"Final memory saved at: {final_memory_path}")
     print(f"Final memory table size: {his_memory_table.get_size()}")
+
+    # Table 15 (training time). For RL, data collection happens during training,
+    # so the paper reports Data Collecting Time = 0 and puts everything in NN Training
+    # Time; we report the split too.
+    if max_episodes > 0:
+        total_train_time = time.time() - train_start_time - total_test_time
+        timing = {
+            "experiment_name": experiment_name,
+            "batch_size": batch_size,
+            "iterations": max_episodes,
+            "episodes": max_episodes * batch_size,
+            "num_updates": num_updates,
+            "alpha": alpha,
+            "total_training_min": total_train_time / 60,       # excludes tests during training
+            "rollout_min": total_rollout_time / 60,            # LLM interaction (data collection)
+            "update_min": total_update_time / 60,              # PPO updates (NN optimization)
+            "other_min": (total_train_time - total_rollout_time - total_update_time) / 60,
+            "tests_during_training_min": total_test_time / 60,
+            "peak_gpu_gib": (torch.cuda.max_memory_allocated() / 2 ** 30
+                             if torch.cuda.is_available() else 0.0),
+        }
+        timing_path = os.path.join(save_dir, f"{experiment_name}_timing.json")
+        with open(timing_path, "w") as f:
+            json.dump(timing, f, indent=2)
+        print("\nTraining time (Table 15):")
+        for k, v in timing.items():
+            print(f"  {k}: {v:.2f}" if isinstance(v, float) else f"  {k}: {v}")
+        print(f"Saved to: {timing_path}")
+        wandb.summary.update({f"timing/{k}": v for k, v in timing.items()
+                              if isinstance(v, (int, float))})
 
     wandb.finish()
     return agent, episode_rewards, best_model_path, best_memory_path
@@ -749,6 +922,14 @@ def parse_args():
     parser.add_argument('--force_planner_episodes', type=int, default=0,
                         help='Number of episodes to force planner action as first step')
     parser.add_argument("--gnn_backbone", type=str, default="dblayer", choices=["dblayer", "homo", "hetero"])
+    parser.add_argument('--alpha', type=float, default=0.0,
+                        help='cost penalty (paper Eq. 4 / Fig. 4): reward = acc - alpha * cost / cost_scale. '
+                             '0 = accuracy only (released-code behaviour)')
+    parser.add_argument('--cost_scale', type=float, default=1000.0,
+                        help='divide step cost by this before applying alpha (same /1000 the memory table uses)')
+    parser.add_argument('--log_responses', type=int, default=0,
+                        help='1 = save question, gold answer, final answer and every LLM call '
+                             'in the test CSVs (for debugging; see scripts/show_test_results.py)')
 
     return parser.parse_args()
 
@@ -828,6 +1009,9 @@ def load_best_model_with_memory(model_path, embed_dim=768, candidate_embed_dim=7
 def main():
     args = parse_args()
 
+    global LOG_RESPONSES
+    LOG_RESPONSES = bool(args.log_responses)
+
     print("Training parameters:")
     for arg, value in vars(args).items():
         print(f"  {arg}: {value}")
@@ -853,7 +1037,9 @@ def main():
         save_dir=args.save_dir,
         load_best_model_path=args.load_best_model_path,
         force_planner_episodes=args.force_planner_episodes,
-        gnn_backbone=args.gnn_backbone
+        gnn_backbone=args.gnn_backbone,
+        alpha=args.alpha,
+        cost_scale=args.cost_scale,
     )
 
     print(f"\nBest model can be loaded using:")

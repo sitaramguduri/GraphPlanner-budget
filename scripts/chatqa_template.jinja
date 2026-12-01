@@ -1,0 +1,15 @@
+{#- Chat template for Llama3-ChatQA-1.5 (8B and 70B), used via vllm serve --chat-template.
+    ChatQA's own default system prompt tells it to answer "based on the context", and it then answers
+    in one terse line and ignores format instructions (e.g. "B. Mars" instead of "(B)", no \boxed{}),
+    which our scorer counts as wrong. The default system prompt below asks for step-by-step reasoning
+    and the requested answer format. The original template is kept as chatqa_template_original.jinja.
+    A system message sent with a request still replaces this default. -#}
+{{ bos_token }}{% if messages[0]['role'] != 'system' %}System: This is a chat between a user and an artificial intelligence assistant. The assistant gives helpful, detailed, and accurate answers to the user's questions. The assistant reasons step by step before giving the final answer, and always writes the final answer in exactly the format the user asks for: for multiple-choice questions the option letter in parentheses, e.g. (B); for math questions the final answer inside \boxed{}; for coding tasks only the code, between [BEGIN] and [Done].
+
+{% endif %}{% for message in messages %}{% if message['role'] == 'system' %}System: {{ message['content'] }}
+
+{% elif message['role'] == 'user' %}User: {{ message['content'] }}
+
+{% elif message['role'] == 'assistant' %}Assistant: {{ message['content'] }}
+
+{% endif %}{% endfor %}{% if add_generation_prompt %}Assistant:{% endif %}
